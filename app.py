@@ -7,11 +7,9 @@ oraz inteligentnego scoringu firm bez płatnych kluczy API.
 import io
 import os
 import time
-import random
 import logging
 from datetime import datetime
 from urllib.parse import quote_plus
-from typing import List, Dict, Any
 
 import streamlit as st
 import pandas as pd
@@ -21,6 +19,8 @@ from openpyxl.utils import get_column_letter
 
 import verifiers
 import scoring
+
+logger = logging.getLogger("app")
 
 # Konfiguracja strony Streamlit
 st.set_page_config(
@@ -419,22 +419,28 @@ with col_smp:
         if os.path.exists("przykladowe_firmy.xlsx"):
             st.session_state.df_input = pd.read_excel("przykladowe_firmy.xlsx")
             st.session_state.df_results = None
+            st.session_state.loaded_file_sig = None
             st.success("Załadowano bazę testową!")
         else:
             st.error("Brak pliku przykladowe_firmy.xlsx.")
 
 if uploaded_file is not None:
-    try:
-        st.session_state.df_input = load_uploaded_file(uploaded_file)
-        st.session_state.df_results = None
-    except Exception as e:
-        st.error(f"Błąd podczas wczytywania pliku: {e}")
+    # Streamlit przeładowuje skrypt przy każdym kliknięciu – wczytujemy plik tylko gdy jest NOWY,
+    # inaczej każdy filtr / pobranie Excela kasowało gotowe wyniki.
+    file_sig = (uploaded_file.name, uploaded_file.size)
+    if st.session_state.get("loaded_file_sig") != file_sig:
+        try:
+            st.session_state.df_input = load_uploaded_file(uploaded_file)
+            st.session_state.df_results = None
+            st.session_state.loaded_file_sig = file_sig
+        except Exception as e:
+            st.error(f"Błąd podczas wczytywania pliku: {e}")
 
 if st.session_state.df_input is not None:
     df_raw = st.session_state.df_input
 
     st.markdown("### 📋 Podgląd danych wejściowych")
-    st.dataframe(df_raw.head(5), use_container_width=True)
+    st.dataframe(df_raw.head(5), width="stretch")
 
     cols_avail = ["(Brak)"] + list(df_raw.columns)
 
@@ -468,13 +474,13 @@ if st.session_state.df_input is not None:
 
     c_btn1, c_btn2, c_btn_sp = st.columns([2, 1, 3])
     with c_btn1:
-        start_btn = st.button("🚀 Rozpocznij Kwalifikację Energetyczną", type="primary", use_container_width=True)
+        start_btn = st.button("🚀 Rozpocznij Kwalifikację Energetyczną", type="primary", width="stretch")
     with c_btn2:
-        stop_btn = st.button("⏹️ Zatrzymaj proces", use_container_width=True)
+        stop_btn = st.button("⏹️ Zatrzymaj proces", width="stretch")
 
     if stop_btn:
         st.session_state.stop_requested = True
-        st.warning("Zażądano zatrzymania! Zostaną zachowane już przetworzone firmy.")
+        st.warning("Proces zatrzymany. Zachowano już przetworzone firmy.")
 
     # ==============================================================================
     # SEKCJA 2: PĘTLA PRZETWARZANIA Z OPTYMALIZACJĄ KOLEJNOŚCI (MODUŁ 1 -> 2 -> 3 -> 4)
@@ -487,15 +493,16 @@ if st.session_state.df_input is not None:
         live_table_box = st.empty()
 
         verified_records = []
-        address_counts = scoring.find_batch_address_duplicates(df_raw.to_dict(orient="records"))
+        st.session_state.df_results = None
+        # Dane do ponownej oceny po zebraniu adresów z KRS (duplikaty adresów w pliku)
+        score_inputs = []
         start_time = time.time()
 
-        for idx, row in df_raw.iterrows():
+        for curr_num, (_, row) in enumerate(df_raw.iterrows(), start=1):
             if st.session_state.stop_requested:
                 status_box.warning("Proces przerwany na żądanie użytkownika.")
                 break
 
-            curr_num = idx + 1
             raw_krs = row[col_krs]
             clean_krs_val = verifiers.clean_krs(raw_krs)
 
@@ -509,7 +516,7 @@ if st.session_state.df_input is not None:
             verifiers.rate_limit_delay(delay_s * 0.6, delay_s * 1.0)
 
             company_name = krs_data.get("nazwa") or name_hint or ""
-            nip_val = krs_data.get("nip") or (clean_nip(str(row[col_nip])) if col_nip != "(Brak)" and pd.notna(row[col_nip]) else "")
+            nip_val = krs_data.get("nip") or (verifiers.clean_nip(str(row[col_nip])) if col_nip != "(Brak)" and pd.notna(row[col_nip]) else "")
             city_val = krs_data.get("miejscowosc") or city_hint or ""
             street_val = krs_data.get("ulica") or ""
             house_val = krs_data.get("nr_domu") or ""
@@ -543,13 +550,11 @@ if st.session_state.df_input is not None:
             dotacje_ue = "NIE"
             szacowana_taryfa = "Nie dotyczy (odrzucona)"
 
-            # Sprawdzenie wirtualnego biura
+            # Sprawdzenie wirtualnego biura (duplikaty adresów doliczane po zakończeniu pętli)
             norm_addr_key = scoring.normalize_address(f"{city_val} {street_val} {house_val} {flat_val}")
-            dup_count = address_counts.get(norm_addr_key, 0)
             is_virtual, virtual_reason = scoring.check_virtual_office(
                 address_str=full_addr, city=city_val, street=street_val,
-                house_num=house_val, flat_num=flat_val,
-                is_batch_duplicate=(dup_count > 2), duplicate_count=dup_count
+                house_num=house_val, flat_num=flat_val
             )
 
             # JEŚLI FIRMA NIE JEST ODRZUCONA -> WYKONAJ DALSZĄ ANALIZĘ (BDO, WWW, DEEP RESEARCH)
@@ -658,6 +663,13 @@ if st.session_state.df_input is not None:
             })
 
             verified_records.append(rec)
+            score_inputs.append({
+                "payload": scoring_payload, "addr_key": norm_addr_key,
+                "addr": dict(address_str=full_addr, city=city_val, street=street_val,
+                             house_num=house_val, flat_num=flat_val),
+            })
+            # Zapis na bieżąco – przycisk "Zatrzymaj" przerywa skrypt, a wyniki zostają
+            st.session_state.df_results = pd.DataFrame(verified_records)
             p_bar.progress(curr_num / total_rows)
 
             # Auto-save backup co X rekordów
@@ -671,10 +683,38 @@ if st.session_state.df_input is not None:
             df_live = pd.DataFrame(verified_records)
             live_cols = ["KRS", "Nazwa_Firmy", "Profil_Energetyczny", "Szacowana_Taryfa", "Lead_Score", "Rekomendacja", "Powod_Odrzucenia"]
             v_live_cols = [c for c in live_cols if c in df_live.columns]
-            live_table_box.dataframe(df_live[v_live_cols].tail(4), use_container_width=True)
+            live_table_box.dataframe(df_live[v_live_cols].tail(4), width="stretch")
+
+        # Duplikaty adresów w pliku (>2 firmy pod tym samym adresem z KRS) -> ponowna ocena wirtualnego biura
+        address_counts = {}
+        for si in score_inputs:
+            if si["addr_key"] and len(si["addr_key"]) > 4:
+                address_counts[si["addr_key"]] = address_counts.get(si["addr_key"], 0) + 1
+        for rec, si in zip(verified_records, score_inputs):
+            dup_count = address_counts.get(si["addr_key"], 0)
+            if dup_count <= 2:
+                continue
+            is_virtual, virtual_reason = scoring.check_virtual_office(
+                **si["addr"], is_batch_duplicate=True, duplicate_count=dup_count
+            )
+            si["payload"]["podejrzenie_wirtualnego_biura"] = is_virtual
+            si["payload"]["powod_wirtualnego_biura"] = virtual_reason
+            score_res = scoring.calculate_lead_score(si["payload"], custom_weights)
+            rec.update({
+                "Lead_Score": score_res["score"],
+                "Rekomendacja": score_res["rekomendacja"],
+                "Kategoria": score_res["kategoria"],
+                "Weryfikacja_Wirtualne_Biuro": "TAK" if is_virtual else "NIE",
+                "Weryfikacja_Powod_Wirtualnego_Biura": virtual_reason,
+                "Uzasadnienie_Punktacji": " | ".join(score_res["breakdown"]),
+            })
 
         elapsed = round(time.time() - start_time, 1)
         st.session_state.df_results = pd.DataFrame(verified_records)
+        try:
+            st.session_state.df_results.to_csv("backup_wyniki.csv", index=False, encoding="utf-8-sig", sep=";")
+        except Exception as ex:
+            logger.warning(f"Błąd auto-zapisu: {ex}")
         status_box.success(f"✅ Ukończono kwalifikację **{len(verified_records)}** firm w czasie **{elapsed}s**! Dane są gotowe do pobrania.")
 
 
@@ -768,7 +808,7 @@ if st.session_state.df_results is not None and len(st.session_state.df_results) 
             data=excel_bytes,
             file_name=f"Kwalifikacja_Energia_B2B_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+            width="stretch",
             type="primary"
         )
 
@@ -779,7 +819,7 @@ if st.session_state.df_results is not None and len(st.session_state.df_results) 
             data=csv_bytes,
             file_name=f"Kwalifikacja_Energia_B2B_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
             mime="text/csv",
-            use_container_width=True
+            width="stretch"
         )
 
     st.markdown("---")
@@ -803,7 +843,7 @@ if st.session_state.df_results is not None and len(st.session_state.df_results) 
         df_view = df_view[df_view["Profil_Energetyczny"].str.contains("WYSOKI", na=False)]
 
     if f_has_contact:
-        df_view = df_view[(df_view["Telefony_WWW"] != "") | (df_view["Maile_WWW"] != "")]
+        df_view = df_view[(df_view["Telefony_WWW"].fillna("") != "") | (df_view["Maile_WWW"].fillna("") != "")]
 
     if f_hide_rejected:
         df_view = df_view[df_view["Kategoria"] != "ODRZUĆ"]
@@ -811,11 +851,11 @@ if st.session_state.df_results is not None and len(st.session_state.df_results) 
     if search_txt:
         q = search_txt.lower()
         mask = (
-            df_view["Nazwa_Firmy"].astype(str).str.lower().str.contains(q) |
-            df_view["Miasto_KRS"].astype(str).str.lower().str.contains(q) |
-            df_view["NIP"].astype(str).str.contains(q) |
-            df_view["KRS"].astype(str).str.contains(q) |
-            df_view["Wykryte_Technologie"].astype(str).str.lower().str.contains(q)
+            df_view["Nazwa_Firmy"].astype(str).str.lower().str.contains(q, regex=False) |
+            df_view["Miasto_KRS"].astype(str).str.lower().str.contains(q, regex=False) |
+            df_view["NIP"].astype(str).str.lower().str.contains(q, regex=False) |
+            df_view["KRS"].astype(str).str.lower().str.contains(q, regex=False) |
+            df_view["Wykryte_Technologie"].astype(str).str.lower().str.contains(q, regex=False)
         )
         df_view = df_view[mask]
 
@@ -829,7 +869,7 @@ if st.session_state.df_results is not None and len(st.session_state.df_results) 
 
     st.dataframe(
         df_view[disp_cols],
-        use_container_width=True,
+        width="stretch",
         height=min(450, 45 + len(df_view) * 38)
     )
 
@@ -838,8 +878,11 @@ if st.session_state.df_results is not None and len(st.session_state.df_results) 
     comp_choices = [f"{row['Nazwa_Firmy']} (KRS: {row['KRS']}) | Score: {row['Lead_Score']} pkt" for _, row in df_view.iterrows()]
 
     if comp_choices:
-        sel_comp_label = st.selectbox("Wybierz podmiot do pełnego podglądu:", options=comp_choices)
-        sel_idx = comp_choices.index(sel_comp_label)
+        sel_idx = st.selectbox(
+            "Wybierz podmiot do pełnego podglądu:",
+            options=list(range(len(comp_choices))),
+            format_func=lambda i: comp_choices[i]
+        )
         c_data = df_view.iloc[sel_idx]
 
         with st.expander(f"⚡ Raport Energetyczny: {c_data['Nazwa_Firmy']}", expanded=True):
@@ -869,7 +912,11 @@ if st.session_state.df_results is not None and len(st.session_state.df_results) 
                 st.markdown(f"**Ślad rekrutacyjny (3 zmiany):** `{c_data.get('Sygnaly_Rekrutacyjne')}`")
                 st.markdown(f"**Dotacje / Inwestycje UE:** `{c_data.get('Dotacje_Inwestycje_UE')}`")
                 st.markdown(f"**Zaległości w Dziale 4 KRS:** `{c_data.get('Zaleglosci_KRS')}`")
-                st.markdown(f"**Kapitał zakładowy:** `{c_data.get('Kapital_Zakladowy'):,.2f} PLN`".replace(",", " "))
+                try:
+                    kapital_txt = f"{float(c_data.get('Kapital_Zakladowy') or 0):,.2f}".replace(",", " ")
+                except (TypeError, ValueError):
+                    kapital_txt = str(c_data.get('Kapital_Zakladowy'))
+                st.markdown(f"**Kapitał zakładowy:** `{kapital_txt} PLN`")
                 st.markdown(f"**Wiek firmy:** `{c_data.get('Wiek_Firmy_Lat')} lat`")
                 st.markdown(f"**Świeża zmiana w KRS (<180 dni):** `{c_data.get('Swieza_Zmiana_KRS')}`")
                 st.markdown("---")
