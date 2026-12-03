@@ -12,8 +12,8 @@ import random
 import logging
 import unicodedata
 from datetime import datetime, date
-from urllib.parse import urlparse, quote_plus
-from typing import List, Dict, Tuple, Any, Optional
+from urllib.parse import urlparse
+from typing import Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -51,6 +51,17 @@ def create_resilient_session(retries: int = 3, backoff_factor: float = 0.8) -> r
     return session
 
 GLOBAL_SESSION = create_resilient_session()
+
+
+def get_ddgs():
+    """Zwraca klienta wyszukiwarki DuckDuckGo.
+    Pakiet `duckduckgo_search` został przemianowany na `ddgs` – stara wersja przestała zwracać wyniki.
+    """
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        from duckduckgo_search import DDGS
+    return DDGS()
 
 def rate_limit_delay(min_s: float = 0.6, max_s: float = 1.2):
     """Losowe opóźnienie chroniące przed blokadą IP przez serwery rządowe i wyszukiwarki."""
@@ -565,10 +576,16 @@ def verify_krs(krs_number: str) -> dict:
 # MODUŁ B: BIAŁA LISTA PODATNIKÓW VAT (API MINISTERSTWA FINANSÓW)
 # ==============================================================================
 
+VAT_API_BASES = [
+    "https://wykazpodatnikowvat.mf.gov.pl/api",
+    "https://wl-api.mf.gov.pl/api",
+]
+
 def verify_vat_whitelist(nip: str) -> dict:
     """
     Sprawdza status VAT oraz rachunki bankowe na Białej Liście Podatników VAT (API MF).
-    Endpoint: https://wl-api.mf.gov.pl/api/search/nip/{nip}?date={dzisiejsza_data}
+    Endpoint: https://wykazpodatnikowvat.mf.gov.pl/api/search/nip/{nip}?date={dzisiejsza_data}
+    (stary adres wl-api.mf.gov.pl działał tylko do 1.12.2026 – zostawiony jako zapasowy)
     """
     clean_n = clean_nip(nip)
     result = {
@@ -588,10 +605,22 @@ def verify_vat_whitelist(nip: str) -> dict:
         return result
 
     today_str = date.today().strftime("%Y-%m-%d")
-    url = f"https://wl-api.mf.gov.pl/api/search/nip/{clean_n}?date={today_str}"
-
     try:
-        resp = GLOBAL_SESSION.get(url, timeout=10)
+        resp = None
+        last_exc = None
+        for base in VAT_API_BASES:
+            try:
+                resp = GLOBAL_SESSION.get(f"{base}/search/nip/{clean_n}?date={today_str}", timeout=10)
+            except Exception as ex:
+                last_exc = ex
+                resp = None
+                continue
+            ctype = resp.headers.get("Content-Type", "")
+            if resp.status_code in (200, 400, 404) and "json" in ctype.lower():
+                break
+        if resp is None:
+            raise last_exc or RuntimeError("Brak odpowiedzi API VAT")
+
         if resp.status_code == 200:
             payload = resp.json().get("result", {})
             subject = payload.get("subject")
@@ -616,6 +645,9 @@ def verify_vat_whitelist(nip: str) -> dict:
                 result["status_vat"] = "Niezarejestrowany / Brak podmiotu"
         elif resp.status_code == 404:
             result["status_vat"] = "Brak w wykazie VAT"
+        elif resp.status_code == 400 and "limit" in resp.text.lower():
+            result["status_vat"] = "BŁĄD SPRAWDZENIA VAT"
+            result["vat_error"] = "Wyczerpany dzienny limit zapytań API Białej Listy (100/dzień)"
         else:
             result["status_vat"] = "BŁĄD SPRAWDZENIA VAT"
             result["vat_error"] = f"Kod odpowiedzi API VAT: {resp.status_code}"
@@ -661,7 +693,9 @@ def check_hard_exclusions(krs_data: dict, vat_data: dict) -> Tuple[bool, str]:
     if status_krs == "BŁĄD POBIERANIA":
         return True, "Błąd pobrania danych KRS / brak podmiotu"
 
-    if status_vat.lower() != "czynny":
+    # Błąd połączenia / limit API to nie dowód braku VAT – takiej firmy nie odrzucamy
+    vat_check_failed = status_vat.upper().startswith("BŁĄD")
+    if not vat_check_failed and status_vat.lower() != "czynny":
         return True, f"Brak czynnego statusu VAT ({status_vat})"
 
     # 2. Spółki Akcyjne (S.A.)
@@ -688,7 +722,7 @@ def check_hard_exclusions(krs_data: dict, vat_data: dict) -> Tuple[bool, str]:
 
     wspolnicy_lower = str(krs_data.get("wspolnicy_str", "")).lower()
     for eg in ENERGY_GROUPS:
-        if re.search(rf"\b{eg}\b", wspolnicy_lower) or eg in wspolnicy_lower:
+        if re.search(rf"(?<!\w){re.escape(eg)}(?!\w)", wspolnicy_lower):
             return True, f"Powiązanie z grupą energetyczną (wykryto: {eg.upper()})"
 
     return False, ""
@@ -847,8 +881,7 @@ def verify_web_presence(nazwa: str, miasto: str = "", nip: str = "", krs_www: st
 
     try:
         time.sleep(random.uniform(0.6, 1.0))
-        from duckduckgo_search import DDGS
-        ddgs = DDGS()
+        ddgs = get_ddgs()
         search_results = list(ddgs.text(query, max_results=6))
 
         if not search_results and nip and nazwa_short:
@@ -1093,8 +1126,7 @@ def search_linkedin_decision_makers(nazwa_skrocona: str) -> str:
         return ""
     try:
         time.sleep(random.uniform(1.0, 1.8))
-        from duckduckgo_search import DDGS
-        ddgs = DDGS()
+        ddgs = get_ddgs()
         query = f'"{nazwa_skrocona}" ("dyrektor" OR "kierownik" OR "energetyk" OR "utrzymania ruchu" OR "prezes" OR "prokurent") site:linkedin.com/in'
         results = list(ddgs.text(query, max_results=3))
 
@@ -1120,8 +1152,7 @@ def search_recruitment_signals(nazwa_skrocona: str) -> str:
         return ""
     try:
         time.sleep(random.uniform(1.0, 1.8))
-        from duckduckgo_search import DDGS
-        ddgs = DDGS()
+        ddgs = get_ddgs()
         query = f'"{nazwa_skrocona}" ("3-zmianowa" OR "trzyzmianowa" OR "ruch ciągły" OR "utrzymania ruchu" OR "energetyk" OR "operator" OR "produkcja") (site:olx.pl OR site:pracuj.pl OR site:indeed.com)'
         results = list(ddgs.text(query, max_results=4))
 
@@ -1149,8 +1180,7 @@ def search_eu_subsidies(nip: str, nazwa_skrocona: str) -> str:
         return "NIE"
     try:
         time.sleep(random.uniform(1.0, 1.8))
-        from duckduckgo_search import DDGS
-        ddgs = DDGS()
+        ddgs = get_ddgs()
         query = f'"{nip or nazwa_skrocona}" ("dotacja" OR "linia produkcyjna" OR "efektywność energetyczna" OR "fotowoltaiczna" OR "termomodernizacja" OR "hala") (site:mapadotacji.gov.pl OR site:bazakonkurencyjnosci.funduszeeuropejskie.gov.pl)'
         results = list(ddgs.text(query, max_results=3))
 
